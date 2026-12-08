@@ -5,6 +5,7 @@
   - 32-bit **OpenRISC 1000, little-endian, no delay slots**
   - 64 KiB SRAM @ `0x00000000`, 2 MiB RAM @ `0x02000000`, SPI flash XIP-mapped @ `0x06000000`
 - **Flash:** Zbit **ZB25VQ64C** (`25VQ64CTJG`), 8 MiB, 2.3–3.6 V (3.3 V OK). Pin 1 = corner by the dot.
+- **microSD slot** (WAD can live on SD like the camera port; watch may also have an SD-card firmware update path)
 - 32.768 kHz RTC crystal, a `TX` test pad (likely UART).
 - Speaker + battery currently detached; powers from USB.
 
@@ -19,6 +20,7 @@
 ## Status
 - [ ] Clean flash dump (first attempt was garbage: only `0xFF`/`0x7F` bytes -> bad DO contact / bus contention)
 - [ ] Confirm `BLDR` header, load into Ghidra
+- [ ] Find SD update filename in dump (camera used `Xly100s.bin` / `hx330x_sdk.bin` — product-specific, do NOT guess)
 - [ ] Find watch equivalents of display/present, palette, ADC/keys, now_ms, file I/O
 - [ ] Port andrewspode's `doom/` platform layer, flash with clip
 
