@@ -28,7 +28,7 @@
 import sys, ctypes
 from ctypes import wintypes
 
-VERSION = "hxdump_win 0.4"
+VERSION = "hxdump_win 0.5"
 
 # ---- 0xCC profile (from andrewspode/hx3302b-x9s-camera, camera build) ----
 CC_READ_SENDER    = 0x06024868   # generic sender: sends N bytes from <source>. RAM ok, XIP-flash -> zeros
@@ -359,29 +359,36 @@ def cmd_usbsearch(start="0x06024000", end="0x06025000"):
     n = wait_for_watch(15)
     if n is None:
         log("Watch not found. Plug it in (no SD needed) and retry."); return
-    reboots = 0; candidates = 0; target = start
+    import time
+    total = (end - start) // 4
+    reboots = 0; candidates = 0; probed = 0; target = start; t0 = time.time()
     while target < end:
+        probed += 1
+        pct = 100.0 * (target - start) / (end - start)
+        tag = "[%5.1f%% %d/%d reb=%d]" % (pct, probed, total, reboots)
         try:
             h = open_drive(n)
         except OSError:
+            print("%s 0x%08X  drive gone, waiting..." % (tag, target), flush=True)
             nn = wait_for_watch(45)
             if nn is None:
                 log("Watch gone. Power-cycle it, then resume: usbsearch 0x%08X 0x%08X" % (target, end)); return
             n = nn; continue
         try:
             d1 = spti(h, cc_cdb(target, SEARCH_SRC1), SCSI_IOCTL_DATA_IN, 16, timeout_s=2)
-            if not _trivial(d1):
+            if _trivial(d1):
+                print("%s 0x%08X  ret=%s" % (tag, target, d1.hex()), flush=True)
+            else:
                 d2 = spti(h, cc_cdb(target, SEARCH_SRC2), SCSI_IOCTL_DATA_IN, 16, timeout_s=2)
                 candidates += 1
-                log("CANDIDATE 0x%08X  ram@0x%08X=%s  ram@0x%08X=%s"
-                    % (target, SEARCH_SRC1, d1.hex(), SEARCH_SRC2, d2.hex()))
+                log("%s 0x%08X  CANDIDATE  a=%s  b=%s" % (tag, target, d1.hex(), d2.hex()))
                 if (not _trivial(d2)) and d2 != d1:
                     log(">>> LIKELY SENDER at 0x%08X <<<  two different RAM addresses came back"
                         " with different, real-looking data." % target)
                     log(">>> Verify/dump next:  py -3 -I hxdump_win.py dumpvia 0x%08X dump1.bin" % target)
                     k32.CloseHandle(h); return
             k32.CloseHandle(h)
-        except Exception:
+        except Exception as e:
             try: k32.CloseHandle(h)
             except Exception: pass
             nn = wait_for_watch(45)
@@ -390,9 +397,15 @@ def cmd_usbsearch(start="0x06024000", end="0x06025000"):
                 log("  py -3 -I hxdump_win.py usbsearch 0x%08X 0x%08X" % (target, end)); return
             if nn != n:
                 reboots += 1; n = nn
+                print("%s 0x%08X  rebooted the watch" % (tag, target), flush=True)
+            else:
+                print("%s 0x%08X  no answer (alive)" % (tag, target), flush=True)
         target += 4
-        if (target & 0x3FF) == 0:
-            log("  ...at 0x%08X  (reboots=%d, candidates=%d)" % (target, reboots, candidates))
+        if probed % 64 == 0:
+            rate = probed / max(time.time() - t0, 1)
+            left = (total - probed) / max(rate, 0.001)
+            log("  --- 0x%08X  %d/%d probed, %d reboots, %d cand, ~%.0f min left ---"
+                % (target, probed, total, reboots, candidates, left / 60.0))
     log("Window done. No clear sender found. reboots=%d candidates=%d" % (reboots, candidates))
     log("Options: widen the window (more time + more risk) or use a SOIC8 clip.")
 
