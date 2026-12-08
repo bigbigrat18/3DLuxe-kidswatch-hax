@@ -28,6 +28,8 @@
 import sys, ctypes
 from ctypes import wintypes
 
+VERSION = "hxdump_win 0.3"
+
 # ---- 0xCC profile (from andrewspode/hx3302b-x9s-camera, camera build) ----
 CC_READ_SENDER    = 0x06024868   # generic sender: sends N bytes from <source>. RAM ok, XIP-flash -> zeros
 CC_WRITE_RECEIVER = 0x060248D8   # receiver: copies data-out payload to <dest>
@@ -167,7 +169,7 @@ def classify(block):
 
 # ---- subcommands ----
 def cmd_find():
-    print("Scanning PhysicalDrive0..15 for the watch (INQUIRY is harmless to all disks)...")
+    print("[%s] Scanning PhysicalDrive0..15 for the watch (INQUIRY is harmless to all disks)..." % VERSION)
     hit = None
     denied = False
     for n in range(16):
