@@ -75,13 +75,24 @@ class SPTD_WB(ctypes.Structure):
     ]
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+# Declare signatures so 64-bit handles/pointers are not truncated to 32-bit ints.
+k32.CreateFileW.restype = wintypes.HANDLE
+k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                            wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+k32.DeviceIoControl.restype = wintypes.BOOL
+k32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                wintypes.LPVOID, wintypes.DWORD,
+                                ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+k32.CloseHandle.restype = wintypes.BOOL
+k32.CloseHandle.argtypes = [wintypes.HANDLE]
 
 def open_drive(n):
     h = k32.CreateFileW(r"\\.\PhysicalDrive%d" % n, GENERIC_READ | GENERIC_WRITE,
                         FILE_SHARE_RW, None, OPEN_EXISTING, 0, None)
-    if h == INVALID_HANDLE:
-        raise OSError("CreateFile PhysicalDrive%d failed (err %d). Run as Administrator, "
-                      "and check the number." % (n, ctypes.get_last_error()))
+    if not h or h == INVALID_HANDLE:
+        err = ctypes.get_last_error()
+        raise OSError("CreateFile PhysicalDrive%d failed (err %d)%s" %
+                      (n, err, " - Access denied; run PowerShell as Administrator." if err == 5 else ""))
     return h
 
 def spti(h, cdb, data_in, xfer_len, data_out=None, timeout_s=15):
@@ -158,10 +169,13 @@ def classify(block):
 def cmd_find():
     print("Scanning PhysicalDrive0..15 for the watch (INQUIRY is harmless to all disks)...")
     hit = None
+    denied = False
     for n in range(16):
         try:
             h = open_drive(n)
-        except OSError:
+        except OSError as e:
+            if "err 5" in str(e):
+                denied = True
             continue
         try:
             _, vendor = inquiry(h)
@@ -174,7 +188,11 @@ def cmd_find():
         finally:
             k32.CloseHandle(h)
     if hit is None:
-        print("\nNo 'Generic Mass-Storage' drive found. Is the watch plugged in and showing as a disk?")
+        if denied:
+            print("\nSome drives were Access Denied -> you're not elevated. "
+                  "Close this and reopen PowerShell with 'Run as administrator'.")
+        else:
+            print("\nNo 'Generic Mass-Storage' drive found. Is the watch plugged in and showing as a disk?")
     else:
         print("\n==> Use PhysicalDrive%d for the other commands." % hit)
 
