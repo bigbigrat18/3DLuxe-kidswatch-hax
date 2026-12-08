@@ -28,3 +28,18 @@
 - Clean legs with IPA (pins 1, 2, 7 especially), slowest speed, set chip manually (ZB25VQ64 / W25Q64), ignore Detect.
 - Read 2–3 times, only trust matching reads. andrewspode also found in-circuit clipping fiddly, needed repeats.
 - Dumps may contain personal photos/settings — check before publishing.
+
+## USB 0xCC backdoor — CONFIRMED PRESENT (2026-12-08)
+- Watch enumerates as `349C:3301` "Generic Mass-Storage 3.10", PhysicalDrive on Windows.
+- Built `tools/hxdump_win.py` (Windows SPTI port of andrewspode's SG_IO tool).
+- `probe` fired `0xCC` targeting camera's sender `0x06024868` → **watch rebooted** (DeviceIoControl err 121 timeout).
+  - => The `0xCC` "call this address" command EXISTS in watch firmware (not rejected as illegal opcode).
+  - => Camera's hardcoded addresses are WRONG for this build (different firmware).
+- **Bootstrap problem:** correct sender/receiver/memcpy addresses require disassembling the firmware,
+  which requires a dump. So the FIRST dump must come from the SPI clip. After that, USB r/w works.
+
+## Clip dump diagnosis
+- Dump #1: 8MB of only FF/7F → floating MISO (bad contact on DO/pin2), NOT real data.
+- EZP later: "chip is empty" (all FF) → chip not answering.
+- Legs visibly crusted with old flux in photos. Priority = clean + reseat, then Read ID.
+- Target JEDEC ID for ZB25VQ64C: **5E 40 17** (Zbit mfr 0x5E, type 0x40, cap 0x17=64Mbit).
