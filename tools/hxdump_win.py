@@ -28,7 +28,7 @@
 import sys, ctypes
 from ctypes import wintypes
 
-VERSION = "hxdump_win 0.3"
+VERSION = "hxdump_win 0.4"
 
 # ---- 0xCC profile (from andrewspode/hx3302b-x9s-camera, camera build) ----
 CC_READ_SENDER    = 0x06024868   # generic sender: sends N bytes from <source>. RAM ok, XIP-flash -> zeros
@@ -311,6 +311,141 @@ def cmd_dump(n, outfile, offset=0, length=8 * 1024 * 1024):
     finally:
         k32.CloseHandle(h)
 
+# ---- auto-recovering device location (drive number can change after a reboot) ----
+def find_watch_drive():
+    for n in range(16):
+        try:
+            h = open_drive(n)
+        except OSError:
+            continue
+        try:
+            _, vendor = inquiry(h)
+            if is_watch(vendor):
+                return n
+        except Exception:
+            pass
+        finally:
+            k32.CloseHandle(h)
+    return None
+
+def wait_for_watch(timeout_s=45):
+    import time
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        n = find_watch_drive()
+        if n is not None:
+            return n
+        time.sleep(1.0)
+    return None
+
+def _trivial(data):
+    return (not data) or all(b == 0 for b in data) or all(b == 0xFF for b in data)
+
+# ---- search for this firmware's "send memory over USB" function ----
+# The 0xCC command calls the address we give it. We hunt for the one that, given a
+# RAM source, returns that RAM over USB. Wrong addresses mostly just reboot the watch;
+# we stay inside the USB-driver neighbourhood (near the camera's sender at 0x06024868)
+# to steer clear of the flash-erase code. RAM is only read, never written.
+SEARCH_SRC1 = 0x02000000
+SEARCH_SRC2 = 0x02000800
+
+def cmd_usbsearch(start="0x06024000", end="0x06025000"):
+    start = int(str(start), 0); end = int(str(end), 0)
+    logf = open("usbsearch.log", "a")
+    def log(m):
+        print(m, flush=True); logf.write(m + "\n"); logf.flush()
+    log("=== [%s] usbsearch 0x%08X..0x%08X ===" % (VERSION, start, end))
+    log("Reading RAM only. Most misses reboot the watch; tool waits and continues.")
+    n = wait_for_watch(15)
+    if n is None:
+        log("Watch not found. Plug it in (no SD needed) and retry."); return
+    reboots = 0; candidates = 0; target = start
+    while target < end:
+        try:
+            h = open_drive(n)
+        except OSError:
+            nn = wait_for_watch(45)
+            if nn is None:
+                log("Watch gone. Power-cycle it, then resume: usbsearch 0x%08X 0x%08X" % (target, end)); return
+            n = nn; continue
+        try:
+            d1 = spti(h, cc_cdb(target, SEARCH_SRC1), SCSI_IOCTL_DATA_IN, 16, timeout_s=2)
+            if not _trivial(d1):
+                d2 = spti(h, cc_cdb(target, SEARCH_SRC2), SCSI_IOCTL_DATA_IN, 16, timeout_s=2)
+                candidates += 1
+                log("CANDIDATE 0x%08X  ram@0x%08X=%s  ram@0x%08X=%s"
+                    % (target, SEARCH_SRC1, d1.hex(), SEARCH_SRC2, d2.hex()))
+                if (not _trivial(d2)) and d2 != d1:
+                    log(">>> LIKELY SENDER at 0x%08X <<<  two different RAM addresses came back"
+                        " with different, real-looking data." % target)
+                    log(">>> Verify/dump next:  py -3 -I hxdump_win.py dumpvia 0x%08X dump1.bin" % target)
+                    k32.CloseHandle(h); return
+            k32.CloseHandle(h)
+        except Exception:
+            try: k32.CloseHandle(h)
+            except Exception: pass
+            nn = wait_for_watch(45)
+            if nn is None:
+                log("Watch didn't return after probing 0x%08X. Power-cycle, then resume:" % target)
+                log("  py -3 -I hxdump_win.py usbsearch 0x%08X 0x%08X" % (target, end)); return
+            if nn != n:
+                reboots += 1; n = nn
+        target += 4
+        if (target & 0x3FF) == 0:
+            log("  ...at 0x%08X  (reboots=%d, candidates=%d)" % (target, reboots, candidates))
+    log("Window done. No clear sender found. reboots=%d candidates=%d" % (reboots, candidates))
+    log("Options: widen the window (more time + more risk) or use a SOIC8 clip.")
+
+def cmd_dumpvia(sender, outfile, offset=0, length=0x800000):
+    sender = int(str(sender), 0); offset = int(str(offset), 0); length = int(str(length), 0)
+    n = wait_for_watch(15)
+    if n is None:
+        raise SystemExit("watch not found")
+    h = open_drive(n)
+    try:
+        # sanity: two different RAM reads should differ
+        a = spti(h, cc_cdb(sender, SEARCH_SRC1), SCSI_IOCTL_DATA_IN, 64, timeout_s=3)
+        b = spti(h, cc_cdb(sender, SEARCH_SRC2), SCSI_IOCTL_DATA_IN, 64, timeout_s=3)
+        print("RAM@%08X: %s" % (SEARCH_SRC1, a[:32].hex()))
+        print("RAM@%08X: %s" % (SEARCH_SRC2, b[:32].hex()))
+        if _trivial(a) or a == b:
+            print("This address doesn't behave like the sender (RAM reads trivial/identical). Stop."); return
+        # try flash via the same sender
+        f0 = spti(h, cc_cdb(sender, FLASH_BASE), SCSI_IOCTL_DATA_IN, 64, timeout_s=3)
+        print("FLASH@06000000: %s  (%s)" % (f0[:32].hex(), classify(f0)))
+        if _trivial(f0):
+            print("\nSender reads RAM but flash comes back blank (same as the camera's DMA sender).")
+            print("Flash needs the copy-to-RAM stub, which needs the receiver+memcpy addresses too.")
+            print("Paste this to Claude; we'll search for those next."); return
+        if f0[4:8] == b"BLDR":
+            print("\n*** BLDR magic via this sender! Reading flash directly. ***")
+        end = offset + length; written = 0
+        print("Dumping flash 0x%X..0x%X via sender 0x%08X -> %s" % (offset, end, sender, outfile))
+        with open(outfile, "wb") as out:
+            pos = offset
+            while pos < end:
+                count = min(256, end - pos)
+                out.write(spti(h, cc_cdb(sender, FLASH_BASE + pos), SCSI_IOCTL_DATA_IN, count, timeout_s=3))
+                pos += count; written += count
+                if written % (256 * 1024) == 0 or pos >= end:
+                    print("  %d / %d (%.0f%%)" % (written, length, 100.0 * written / length), flush=True)
+        print("Done -> %s. Run dumpvia twice and compare the files." % outfile)
+    finally:
+        k32.CloseHandle(h)
+
+def cmd_callread(target, source, length):
+    target = int(str(target), 0); source = int(str(source), 0); length = int(str(length), 0)
+    n = wait_for_watch(15)
+    if n is None:
+        raise SystemExit("watch not found")
+    h = open_drive(n)
+    try:
+        data = spti(h, cc_cdb(target, source), SCSI_IOCTL_DATA_IN, length, timeout_s=3)
+        print("target=0x%08X source=0x%08X len=%d -> %s (%s)"
+              % (target, source, length, data.hex(), classify(data)))
+    finally:
+        k32.CloseHandle(h)
+
 USAGE = __doc__
 
 def main(argv):
@@ -324,6 +459,9 @@ def main(argv):
         elif cmd == "installstub":   cmd_installstub(int(argv[2]))
         elif cmd == "flashpeek":     cmd_flashpeek(int(argv[2]))
         elif cmd == "dump":          cmd_dump(int(argv[2]), argv[3], *(argv[4:6]))
+        elif cmd == "usbsearch":     cmd_usbsearch(*(argv[2:4]))
+        elif cmd == "dumpvia":       cmd_dumpvia(argv[2], argv[3], *(argv[4:6]))
+        elif cmd == "callread":      cmd_callread(argv[2], argv[3], argv[4])
         else:
             print(USAGE); return 2
     except (OSError, RuntimeError, ValueError, SystemExit) as e:
