@@ -28,7 +28,7 @@
 import sys, ctypes
 from ctypes import wintypes
 
-VERSION = "hxdump_win 0.6"
+VERSION = "hxdump_win 0.7"
 
 # ---- 0xCC profile (from andrewspode/hx3302b-x9s-camera, camera build) ----
 CC_READ_SENDER    = 0x06024868   # generic sender: sends N bytes from <source>. RAM ok, XIP-flash -> zeros
@@ -349,30 +349,67 @@ def _trivial(data):
 SEARCH_SRC1 = 0x02000000
 SEARCH_SRC2 = 0x02000800
 
-def cmd_usbsearch(start="0x06024000", end="0x06025000"):
-    start = int(str(start), 0); end = int(str(end), 0)
+STATE_FILE = "usbsearch.state"
+
+def recover_watch(log, target, end):
+    """Wait for the watch to re-enumerate; if it stays gone, pause for a manual
+    power-cycle instead of quitting, so a long grind survives hard hangs."""
+    nn = wait_for_watch(30)
+    if nn is not None:
+        return nn
+    while nn is None:
+        log("Watch hung at 0x%08X and didn't auto-recover." % target)
+        try:
+            input("  >>> Unplug and replug the watch, then press Enter to keep going (Ctrl+C to stop)... ")
+        except (EOFError, KeyboardInterrupt):
+            log("Stopping. Resume later with: usbsearch 0x%08X 0x%08X" % (target, end)); return None
+        nn = wait_for_watch(30)
+    return nn
+
+def cmd_usbsearch(start=None, end="0x06025000"):
+    end = int(str(end), 0)
     logf = open("usbsearch.log", "a")
     def log(m):
         print(m, flush=True); logf.write(m + "\n"); logf.flush()
+    # resume automatically from saved state unless an explicit start is given
+    if start is None:
+        start = 0x06024000
+        try:
+            with open(STATE_FILE) as sf:
+                saved = int(sf.read().strip(), 0)
+                if start <= saved < end:
+                    start = saved
+                    log("Resuming from saved position 0x%08X" % start)
+        except Exception:
+            pass
+    else:
+        start = int(str(start), 0)
     log("=== [%s] usbsearch 0x%08X..0x%08X ===" % (VERSION, start, end))
-    log("Reading RAM only. Most misses reboot the watch; tool waits and continues.")
-    n = wait_for_watch(15)
-    if n is None:
-        log("Watch not found. Plug it in (no SD needed) and retry."); return
+    log("Reading RAM only. Misses reboot the watch; tool waits (and pauses for a")
+    log("power-cycle if it hard-hangs). Progress saved to %s, so you can stop/resume." % STATE_FILE)
     import time
+    n = wait_for_watch(20)
+    if n is None:
+        n = recover_watch(log, start, end)
+        if n is None:
+            return
     total = (end - start) // 4
     reboots = 0; candidates = 0; probed = 0; target = start; t0 = time.time()
     while target < end:
+        try:
+            with open(STATE_FILE, "w") as sf:
+                sf.write("0x%08X" % target)
+        except Exception:
+            pass
         probed += 1
         pct = 100.0 * (target - start) / (end - start)
         tag = "[%5.1f%% %d/%d reb=%d]" % (pct, probed, total, reboots)
         try:
             h = open_drive(n)
         except OSError:
-            print("%s 0x%08X  drive gone, waiting..." % (tag, target), flush=True)
-            nn = wait_for_watch(45)
+            nn = recover_watch(log, target, end)
             if nn is None:
-                log("Watch gone. Power-cycle it, then resume: usbsearch 0x%08X 0x%08X" % (target, end)); return
+                return
             n = nn; continue
         try:
             d1 = spti(h, cc_cdb(target, SEARCH_SRC1), SCSI_IOCTL_DATA_IN, 16, timeout_s=2)
@@ -388,16 +425,15 @@ def cmd_usbsearch(start="0x06024000", end="0x06025000"):
                     log(">>> Verify/dump next:  py -3 -I hxdump_win.py dumpvia 0x%08X dump1.bin" % target)
                     k32.CloseHandle(h); return
             k32.CloseHandle(h)
-        except Exception as e:
+        except Exception:
             try: k32.CloseHandle(h)
             except Exception: pass
-            nn = wait_for_watch(45)
+            nn = recover_watch(log, target, end)
             if nn is None:
-                log("Watch didn't return after probing 0x%08X. Power-cycle, then resume:" % target)
-                log("  py -3 -I hxdump_win.py usbsearch 0x%08X 0x%08X" % (target, end)); return
+                return
             if nn != n:
                 reboots += 1; n = nn
-                print("%s 0x%08X  rebooted the watch" % (tag, target), flush=True)
+                print("%s 0x%08X  rebooted" % (tag, target), flush=True)
             else:
                 print("%s 0x%08X  no answer (alive)" % (tag, target), flush=True)
         target += 4
@@ -406,8 +442,14 @@ def cmd_usbsearch(start="0x06024000", end="0x06025000"):
             left = (total - probed) / max(rate, 0.001)
             log("  --- 0x%08X  %d/%d probed, %d reboots, %d cand, ~%.0f min left ---"
                 % (target, probed, total, reboots, candidates, left / 60.0))
+    try:
+        import os
+        os.remove(STATE_FILE)
+    except Exception:
+        pass
     log("Window done. No clear sender found. reboots=%d candidates=%d" % (reboots, candidates))
-    log("Options: widen the window (more time + more risk) or use a SOIC8 clip.")
+    log("If nothing hit here, the watch keeps its sender far from the camera's spot,")
+    log("and USB is genuinely exhausted -- the dump needs the flash pins.")
 
 # ---- opcode scan: map which SCSI commands the watch answers ----
 # We invoke the firmware's REAL command handlers (not random code), so this should
