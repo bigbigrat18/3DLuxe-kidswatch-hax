@@ -28,7 +28,7 @@
 import sys, ctypes
 from ctypes import wintypes
 
-VERSION = "hxdump_win 0.5"
+VERSION = "hxdump_win 0.6"
 
 # ---- 0xCC profile (from andrewspode/hx3302b-x9s-camera, camera build) ----
 CC_READ_SENDER    = 0x06024868   # generic sender: sends N bytes from <source>. RAM ok, XIP-flash -> zeros
@@ -409,6 +409,85 @@ def cmd_usbsearch(start="0x06024000", end="0x06025000"):
     log("Window done. No clear sender found. reboots=%d candidates=%d" % (reboots, candidates))
     log("Options: widen the window (more time + more risk) or use a SOIC8 clip.")
 
+# ---- opcode scan: map which SCSI commands the watch answers ----
+# We invoke the firmware's REAL command handlers (not random code), so this should
+# not crash the watch. We skip every opcode that could write/erase/format/change
+# state, and only ever ask for data IN. Goal: find a vendor command that hands back
+# flash, which would make dumping trivial.
+SCAN_DENY = set([
+    0x04, 0x07, 0x0A, 0x0B, 0x0C, 0x0E, 0x11, 0x14, 0x15, 0x16, 0x17, 0x19, 0x1B,
+    0x1D, 0x1E, 0x24, 0x2A, 0x2C, 0x2D, 0x2E, 0x33, 0x35, 0x38, 0x39, 0x3A, 0x3B,
+    0x3F, 0x40, 0x41, 0x42, 0x47, 0x48, 0x49, 0x4C, 0x51, 0x53, 0x55, 0x56, 0x57,
+    0x5D, 0x7F, 0x83, 0x84, 0x85, 0x89, 0x8A, 0x8E, 0x8F, 0x91, 0x93, 0x94, 0x95,
+    0x96, 0x9C, 0xA1, 0xA2, 0xA6, 0xAA, 0xAC, 0xAE, 0xAF, 0xB5, 0xB6,
+    0xCC,  # arbitrary-call: crashes on wrong address, handled by usbsearch
+    0xCE,  # sets the RTC (side effect)
+])
+STD_NAMES = {0x00: "TEST UNIT READY", 0x03: "REQUEST SENSE", 0x12: "INQUIRY",
+             0x1A: "MODE SENSE(6)", 0x23: "READ FORMAT CAPACITIES",
+             0x25: "READ CAPACITY", 0x28: "READ(10)", 0x5A: "MODE SENSE(10)"}
+
+def cmd_usbscan(lo="0x00", hi="0x100"):
+    lo = int(str(lo), 0); hi = int(str(hi), 0)
+    logf = open("usbscan.log", "a")
+    def log(m):
+        print(m, flush=True); logf.write(m + "\n"); logf.flush()
+    log("=== [%s] usbscan opcodes 0x%02X..0x%02X ===" % (VERSION, lo, hi - 1))
+    log("Invoking real command handlers, data-IN only, destructive opcodes skipped.")
+    n = wait_for_watch(15)
+    if n is None:
+        log("Watch not found."); return
+    answered = []
+    for op in range(lo, hi):
+        if op in SCAN_DENY:
+            continue
+        try:
+            h = open_drive(n)
+        except OSError:
+            nn = wait_for_watch(45)
+            if nn is None:
+                log("Watch gone at opcode 0x%02X; power-cycle and resume: usbscan 0x%02X 0x%02X" % (op, op, hi)); return
+            n = nn; continue
+        try:
+            cdb = [op] + [0] * 15
+            data = spti(h, cdb, SCSI_IOCTL_DATA_IN, 64, timeout_s=3)
+            name = STD_NAMES.get(op, "vendor?" if op >= 0x80 or op in (0xC0, 0xCF, 0xD0) else "")
+            cls = classify(data)
+            vend = "  <== VENDOR, returns data" if (not _trivial(data) and op not in STD_NAMES) else ""
+            log("  0x%02X %-22s GOOD  %s  %s%s" % (op, name, data[:24].hex(), cls, vend))
+            answered.append(op)
+            k32.CloseHandle(h)
+        except RuntimeError:
+            # CHECK CONDITION = opcode not supported / needs different params. Harmless.
+            k32.CloseHandle(h)
+        except Exception:
+            try: k32.CloseHandle(h)
+            except Exception: pass
+            nn = wait_for_watch(45)
+            if nn is None:
+                log("Watch didn't return after opcode 0x%02X; power-cycle and resume: usbscan 0x%02X 0x%02X" % (op, op, hi)); return
+            n = nn
+    log("Scan done. Opcodes that answered GOOD: %s" % ", ".join("0x%02X" % o for o in answered))
+    log("Any line tagged VENDOR that returns real data is worth probing with `cdbread`.")
+
+def cmd_cdbread(*args):
+    # cdbread LEN b0 b1 b2 ...   send an arbitrary CDB, read LEN bytes
+    length = int(str(args[0]), 0)
+    cdb = [int(str(x), 0) & 0xFF for x in args[1:]]
+    if not cdb:
+        raise SystemExit("usage: cdbread LEN OP b1 b2 ...")
+    n = wait_for_watch(15)
+    if n is None:
+        raise SystemExit("watch not found")
+    h = open_drive(n)
+    try:
+        data = spti(h, cdb, SCSI_IOCTL_DATA_IN, length, timeout_s=3)
+        print("CDB", " ".join("%02x" % b for b in cdb))
+        print("ret(%d): %s" % (len(data), data.hex()))
+        print("class:", classify(data))
+    finally:
+        k32.CloseHandle(h)
+
 def cmd_dumpvia(sender, outfile, offset=0, length=0x800000):
     sender = int(str(sender), 0); offset = int(str(offset), 0); length = int(str(length), 0)
     n = wait_for_watch(15)
@@ -472,6 +551,8 @@ def main(argv):
         elif cmd == "installstub":   cmd_installstub(int(argv[2]))
         elif cmd == "flashpeek":     cmd_flashpeek(int(argv[2]))
         elif cmd == "dump":          cmd_dump(int(argv[2]), argv[3], *(argv[4:6]))
+        elif cmd == "usbscan":       cmd_usbscan(*(argv[2:4]))
+        elif cmd == "cdbread":       cmd_cdbread(*(argv[2:]))
         elif cmd == "usbsearch":     cmd_usbsearch(*(argv[2:4]))
         elif cmd == "dumpvia":       cmd_dumpvia(argv[2], argv[3], *(argv[4:6]))
         elif cmd == "callread":      cmd_callread(argv[2], argv[3], argv[4])
